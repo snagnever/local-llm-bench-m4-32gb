@@ -120,6 +120,13 @@ correspond to cumulative monthly snapshots — v6 covers problems through ~April
 Both `functional` (LeetCode-style) and `stdin` (AtCoder/Codeforces-style) test types
 are executed with a 12s per-test timeout; pass@1 = all tests pass.
 
+**Isolation of the graded code.** `humaneval` and `livecodebench` run code that the model
+wrote. `bench2.py` runs each program with `sandbox-exec` (macOS): no network, no access to
+the home directory, a minimal environment, and a new working directory as the only place
+it can write. On a machine without `sandbox-exec` the grader stops. Pass `--no-sandbox` to
+run without it. The LiveCodeBench loader downloads one pinned commit of the dataset
+(`LCB_REVISION`).
+
 ### View results
 
 ```bash

@@ -20,7 +20,7 @@ Usage:
 Benchmarks: mmlu, math, humaneval, gpqa, drop, livecodebench
 """
 import time, json, sys, os, subprocess, re, random, argparse, tempfile
-import io, pickle
+import io, pickle, shutil
 from datetime import datetime
 from urllib.request import urlopen, Request
 from pathlib import Path
@@ -521,6 +521,85 @@ def extract_python_code(text):
 
 LCB_TIMEOUT_S = 12  # per-test timeout
 
+# ---- Isolation of the graded programs ----
+# The graders run code that a model wrote. run_isolated keeps that code away from the
+# network, the home directory and the environment of the grader.
+
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"  # macOS only
+SANDBOX_ENABLED = True  # --no-sandbox clears it
+
+
+class SandboxUnavailable(RuntimeError):
+    """The sandbox is on but this machine has no sandbox-exec."""
+
+
+def _sbpl(path):
+    return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _links_on(path):
+    """Every symbolic link that the kernel reads to resolve `path`."""
+    links, path = [], os.path.abspath(path)
+    for _ in range(40):  # same order as the kernel limit on nested links
+        current, parts = "/", path.strip("/").split("/")
+        for i, part in enumerate(parts):
+            current = os.path.join(current, part)
+            if os.path.islink(current):
+                links.append(current)
+                target = os.path.join(os.path.dirname(current), os.readlink(current))
+                path = os.path.normpath(os.path.join(target, *parts[i + 1:]))
+                break
+        else:
+            break
+    return links
+
+
+def _python_paths():
+    """Directories and links of the running interpreter and its packages. uv keeps them
+    below the home directory, so the profile needs a rule that opens them again."""
+    roots = [sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix]
+    roots += [p for p in sys.path if os.path.basename(p) in ("site-packages", "dist-packages")]
+    dirs = sorted({os.path.realpath(p) for p in roots if os.path.isdir(p)})
+    links = sorted({link for p in [sys.executable, *roots] for link in _links_on(p)})
+    return dirs, links
+
+
+def _sandbox_profile(program, workdir):
+    """Profile for sandbox-exec. A later rule wins over an earlier one."""
+    home = os.path.realpath(os.path.expanduser("~"))
+    dirs, links = _python_paths()
+    readable = [f"(subpath {_sbpl(p)})" for p in [*dirs, workdir]]
+    readable += [f"(literal {_sbpl(p)})" for p in [*links, program]]
+    return "\n".join([
+        "(version 1)",
+        "(allow default)",
+        "(deny network*)",
+        f"(deny file-read* (subpath {_sbpl(home)}))",
+        f"(allow file-read* {' '.join(readable)})",
+        "(deny file-write*)",
+        f'(allow file-write* (subpath {_sbpl(workdir)}) (literal "/dev/null"))',
+    ])
+
+
+def run_isolated(path, stdin=None, timeout=LCB_TIMEOUT_S):
+    """Run the Python program at `path` with no network, no access to the home directory,
+    a minimal environment and a new working directory, the only place it can write."""
+    workdir = os.path.realpath(tempfile.mkdtemp(prefix="bench2_run_"))
+    try:
+        command = [sys.executable, "-I", path]
+        if SANDBOX_ENABLED:
+            if not os.access(SANDBOX_EXEC, os.X_OK):
+                raise SandboxUnavailable(
+                    f"{SANDBOX_EXEC} not found: the graded programs would run with no isolation. "
+                    "Run on macOS, or pass --no-sandbox to accept that.")
+            command = [SANDBOX_EXEC, "-p", _sandbox_profile(os.path.realpath(path), workdir), *command]
+        env = {"PATH": "/usr/bin:/bin", "HOME": workdir, "TMPDIR": workdir}
+        env.update({k: os.environ[k] for k in ("LANG", "LC_ALL", "LC_CTYPE") if k in os.environ})
+        return subprocess.run(command, input=stdin, capture_output=True, text=True,
+                              timeout=timeout, cwd=workdir, env=env)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
 # Tests in code_generation_lite that contradict the problem statement, as indices into
 # public + private tests. The grader skips them.
 LCB_INVALID_TESTS = {
@@ -548,10 +627,7 @@ def _run_lcb_program(program, stdin=None):
     try:
         with os.fdopen(fd, 'w') as fh:
             fh.write(f"{LCB_PRELUDE}\n{program}")
-        return subprocess.run(
-            [sys.executable, path],
-            input=stdin, capture_output=True, text=True, timeout=LCB_TIMEOUT_S,
-        )
+        return run_isolated(path, stdin=stdin, timeout=LCB_TIMEOUT_S)
     finally:
         os.unlink(path)
 
@@ -592,6 +668,8 @@ def _run_lcb_functional_test(code, test_case, fn_name, starter_code):
         return (got == expected), 'ok' if got == expected else f'mismatch'
     except subprocess.TimeoutExpired:
         return False, 'timeout'
+    except SandboxUnavailable:
+        raise
     except Exception as e:
         return False, f'exec_error: {e}'
 
@@ -608,6 +686,8 @@ def _run_lcb_stdin_test(code, test_case):
         return (got_lines == exp_lines), 'ok' if got_lines == exp_lines else 'mismatch'
     except subprocess.TimeoutExpired:
         return False, 'timeout'
+    except SandboxUnavailable:
+        raise
     except Exception as e:
         return False, f'exec_error: {e}'
 
@@ -688,11 +768,12 @@ def grade(benchmark, question, response_text, finish_reason):
             with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False) as f:
                 f.write(full_code)
                 f.flush()
-                result = subprocess.run([sys.executable, f.name],
-                                      capture_output=True, text=True, timeout=10)
+                result = run_isolated(f.name, timeout=10)
                 ok = result.returncode == 0
                 os.unlink(f.name)
                 return ok, question['entry_point'], 'pass' if ok else 'fail'
+        except SandboxUnavailable:
+            raise
         except Exception as e:
             return False, question['entry_point'], f'exec_error: {e}'
 
@@ -924,7 +1005,10 @@ if __name__ == '__main__':
     parser.add_argument("--min-p", type=float, default=None)
     parser.add_argument("--presence-penalty", type=float, default=None)
     parser.add_argument("--repetition-penalty", type=float, default=None)
+    parser.add_argument("--no-sandbox", action="store_true",
+                        help="Run the graded programs without sandbox-exec (no isolation from the network and the home directory)")
     args = parser.parse_args()
+    SANDBOX_ENABLED = not args.no_sandbox
     REASONING_EFFORT = args.reasoning_effort
     TEMPERATURE = args.temperature
     SAMPLING = sampling_from_args(top_p=args.top_p, top_k=args.top_k, min_p=args.min_p,
