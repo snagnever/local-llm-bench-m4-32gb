@@ -20,6 +20,7 @@ Usage:
 Benchmarks: mmlu, math, humaneval, gpqa, drop, livecodebench
 """
 import time, json, sys, os, subprocess, re, random, argparse, tempfile
+import io, pickle
 from datetime import datetime
 from urllib.request import urlopen, Request
 from pathlib import Path
@@ -383,10 +384,22 @@ LCB_INSTR_STDIN = (
     "### Answer: (use the provided format with backticks)"
 )
 
+class _NoGlobalsUnpickler(pickle.Unpickler):
+    """Unpickler for the private tests of LiveCodeBench. The payload is a pickled string,
+    which names no class. A pickle that names one can run code on load, so it is refused."""
+
+    def find_class(self, module, name):
+        raise pickle.UnpicklingError(f"the pickle names {module}.{name}; only a string is allowed")
+
+
+def _load_pickled_string(data):
+    return _NoGlobalsUnpickler(io.BytesIO(data)).load()
+
+
 def _decode_lcb_private_tests(raw):
     """Private tests in LiveCodeBench are stored either as raw JSON or as
     base64-encoded zlib-compressed JSON/pickle. Try both."""
-    import base64, zlib, pickle
+    import base64, zlib
     if not raw:
         return []
     try:
@@ -399,10 +412,14 @@ def _decode_lcb_private_tests(raw):
         try:
             return json.loads(decompressed)
         except Exception:
-            return json.loads(pickle.loads(decompressed))
+            return json.loads(_load_pickled_string(decompressed))
     except Exception as e:
         print(f"  WARN: could not decode private tests: {e}", file=sys.stderr)
         return []
+
+# Commit of livecodebench/code_generation_lite that the loaders download. A pinned commit
+# keeps the tests the same between runs and stops a changed dataset from reaching the grader.
+LCB_REVISION = "0fe84c3912ea0c4d4a78037083943e8f0c4dd505"
 
 LCB_VERSION_FILES = {
     "release_v1": ["test.jsonl"],
@@ -428,6 +445,7 @@ def load_livecodebench_questions(n, version="release_v6"):
             repo_id="livecodebench/code_generation_lite",
             filename=fname,
             repo_type="dataset",
+            revision=LCB_REVISION,
         )
         with open(path) as f:
             for line in f:
