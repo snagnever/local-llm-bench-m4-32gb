@@ -355,6 +355,7 @@ def load_humaneval_questions(n):
             'question_num': i + 1,
             'dataset_idx': idx,
             'entry_point': row['entry_point'],
+            'prompt': row['prompt'],
             'test_code': row['test'],
             'messages': [
                 {"role": "system", "content": "You are a helpful assistant."},
@@ -502,6 +503,13 @@ def extract_python_code(text):
 
 LCB_TIMEOUT_S = 12  # per-test timeout
 
+# Tests in code_generation_lite that contradict the problem statement, as indices into
+# public + private tests. The grader skips them.
+LCB_INVALID_TESTS = {
+    "abc397_d": {41},  # N=27 expects "3 0", but x and y must be positive
+    "3442": {2},       # rewardValues goes down to -999, but the minimum is 1
+}
+
 # Import prelude of the official LiveCodeBench runner
 # (lcb_runner/evaluation/testing_util.py, import_string). Solutions may rely on
 # these names without importing them, e.g. `List[int]` from typing.
@@ -599,7 +607,10 @@ def grade_livecodebench(question, response_text):
     fn_name = question.get('fn_name')
     starter = question.get('starter_code', '')
 
+    invalid = LCB_INVALID_TESTS.get(question['question_id'], ())
     for idx, tc in enumerate(tests):
+        if idx in invalid:
+            continue
         tc_type = tc.get('testtype', testtype)
         if tc_type == 'functional':
             if not fn_name:
@@ -610,6 +621,13 @@ def grade_livecodebench(question, response_text):
         if not ok:
             return False, question['question_id'], f'fail_test{idx}:{reason}'
     return True, question['question_id'], 'pass'
+
+def humaneval_program(question, code):
+    """Test program for a HumanEval answer. The prompt goes first, as in the official
+    harness: an answer may use its imports and its helper functions (e.g. `poly` in
+    HumanEval/32). `pass` closes the unfinished target function, which `code` redefines."""
+    return (f"{question['prompt']}\n    pass\n\n{code}\n{question['test_code']}"
+            f"\ncheck({question['entry_point']})")
 
 # ---- Grading ----
 
@@ -648,7 +666,7 @@ def grade(benchmark, question, response_text, finish_reason):
             code = code.split("```")[1].split("```")[0]
         import tempfile
         try:
-            full_code = code + "\n" + question['test_code'] + f"\ncheck({question['entry_point']})"
+            full_code = humaneval_program(question, code)
             with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False) as f:
                 f.write(full_code)
                 f.flush()
