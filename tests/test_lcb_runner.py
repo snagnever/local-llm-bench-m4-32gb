@@ -60,3 +60,28 @@ def test_temp_files_are_removed(tmp_path, monkeypatch):
     monkeypatch.setattr(bench2.tempfile, "tempdir", str(tmp_path))
     bench2.grade_livecodebench(FUNCTIONAL_Q, ANNOTATED)
     assert list(tmp_path.iterdir()) == []
+
+
+def _stdin_question(question_id, n_tests, bad_index):
+    """Echo problem where only the test at `bad_index` expects something else."""
+    tests = [{"testtype": "stdin", "input": str(i), "output": "wrong" if i == bad_index else str(i)}
+             for i in range(n_tests)]
+    return {"question_id": question_id, "testtype": "stdin", "test_cases": tests}
+
+
+ECHO = "```python\nprint(input())\n```"
+
+
+def test_known_invalid_test_is_skipped():
+    ok, _, reason = bench2.grade_livecodebench(_stdin_question("abc397_d", 43, 41), ECHO)
+    assert ok and reason == "pass", reason
+
+
+def test_valid_tests_of_the_same_problem_still_count():
+    ok, _, reason = bench2.grade_livecodebench(_stdin_question("abc397_d", 43, 42), ECHO)
+    assert not ok and reason == "fail_test42:mismatch"
+
+
+def test_other_problems_keep_every_test():
+    ok, _, reason = bench2.grade_livecodebench(_stdin_question("abc000_a", 43, 41), ECHO)
+    assert not ok and reason == "fail_test41:mismatch"

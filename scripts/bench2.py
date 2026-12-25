@@ -20,6 +20,7 @@ Usage:
 Benchmarks: mmlu, math, humaneval, gpqa, drop, livecodebench
 """
 import time, json, sys, os, subprocess, re, random, argparse, tempfile
+import io, pickle, shutil
 from datetime import datetime
 from urllib.request import urlopen, Request
 from pathlib import Path
@@ -355,6 +356,7 @@ def load_humaneval_questions(n):
             'question_num': i + 1,
             'dataset_idx': idx,
             'entry_point': row['entry_point'],
+            'prompt': row['prompt'],
             'test_code': row['test'],
             'messages': [
                 {"role": "system", "content": "You are a helpful assistant."},
@@ -382,10 +384,22 @@ LCB_INSTR_STDIN = (
     "### Answer: (use the provided format with backticks)"
 )
 
+class _NoGlobalsUnpickler(pickle.Unpickler):
+    """Unpickler for the private tests of LiveCodeBench. The payload is a pickled string,
+    which names no class. A pickle that names one can run code on load, so it is refused."""
+
+    def find_class(self, module, name):
+        raise pickle.UnpicklingError(f"the pickle names {module}.{name}; only a string is allowed")
+
+
+def _load_pickled_string(data):
+    return _NoGlobalsUnpickler(io.BytesIO(data)).load()
+
+
 def _decode_lcb_private_tests(raw):
     """Private tests in LiveCodeBench are stored either as raw JSON or as
     base64-encoded zlib-compressed JSON/pickle. Try both."""
-    import base64, zlib, pickle
+    import base64, zlib
     if not raw:
         return []
     try:
@@ -398,10 +412,14 @@ def _decode_lcb_private_tests(raw):
         try:
             return json.loads(decompressed)
         except Exception:
-            return json.loads(pickle.loads(decompressed))
+            return json.loads(_load_pickled_string(decompressed))
     except Exception as e:
         print(f"  WARN: could not decode private tests: {e}", file=sys.stderr)
         return []
+
+# Commit of livecodebench/code_generation_lite that the loaders download. A pinned commit
+# keeps the tests the same between runs and stops a changed dataset from reaching the grader.
+LCB_REVISION = "0fe84c3912ea0c4d4a78037083943e8f0c4dd505"
 
 LCB_VERSION_FILES = {
     "release_v1": ["test.jsonl"],
@@ -427,6 +445,7 @@ def load_livecodebench_questions(n, version="release_v6"):
             repo_id="livecodebench/code_generation_lite",
             filename=fname,
             repo_type="dataset",
+            revision=LCB_REVISION,
         )
         with open(path) as f:
             for line in f:
@@ -502,6 +521,108 @@ def extract_python_code(text):
 
 LCB_TIMEOUT_S = 12  # per-test timeout
 
+# ---- Isolation of the graded programs ----
+# The graders run code that a model wrote. run_isolated keeps that code away from the
+# network, the home directory and the environment of the grader.
+
+SANDBOX_EXEC = "/usr/bin/sandbox-exec"  # macOS only
+SANDBOX_ENABLED = True  # --no-sandbox clears it
+
+
+class SandboxUnavailable(RuntimeError):
+    """The sandbox is on but this machine has no sandbox-exec."""
+
+
+def _sbpl(path):
+    return '"' + path.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _links_on(path):
+    """Every symbolic link that the kernel reads to resolve `path`."""
+    links, path = [], os.path.abspath(path)
+    for _ in range(40):  # same order as the kernel limit on nested links
+        current, parts = "/", path.strip("/").split("/")
+        for i, part in enumerate(parts):
+            current = os.path.join(current, part)
+            if os.path.islink(current):
+                links.append(current)
+                target = os.path.join(os.path.dirname(current), os.readlink(current))
+                path = os.path.normpath(os.path.join(target, *parts[i + 1:]))
+                break
+        else:
+            break
+    return links
+
+
+def _python_paths():
+    """Directories and links of the running interpreter and its packages. uv keeps them
+    below the home directory, so the profile needs a rule that opens them again."""
+    roots = [sys.prefix, sys.base_prefix, sys.exec_prefix, sys.base_exec_prefix]
+    roots += [p for p in sys.path if os.path.basename(p) in ("site-packages", "dist-packages")]
+    dirs = sorted({os.path.realpath(p) for p in roots if os.path.isdir(p)})
+    links = sorted({link for p in [sys.executable, *roots] for link in _links_on(p)})
+    return dirs, links
+
+
+def _ancestors(path):
+    """Every directory above `path`, without the root."""
+    found, path = [], os.path.dirname(path)
+    while path != "/":
+        found.append(path)
+        path = os.path.dirname(path)
+    return found
+
+
+def _sandbox_profile(program, workdir):
+    """Profile for sandbox-exec. It denies by default. A later rule wins over an earlier one.
+    Known limit: no rule blocks the sysctl KERN_PROCARGS2, so the program can read the
+    arguments and the start environment of the processes of the same user."""
+    dirs, links = _python_paths()
+    interpreter = os.path.realpath(sys.executable)
+    code = [f"(subpath {_sbpl(p)})" for p in dirs]
+    files = [f"(subpath {_sbpl(workdir)})"] + [f"(literal {_sbpl(p)})" for p in [*links, program]]
+    # The interpreter reads the attributes of each directory above a path that it opens.
+    above = sorted({a for p in [*dirs, *links, program, workdir, interpreter] for a in _ancestors(p)})
+    return "\n".join([
+        "(version 1)",
+        "(deny default)",
+        '(import "system.sb")',  # system libraries, devices and the calls that a process needs to start
+        "(deny network*)",
+        "(deny mach-lookup)",  # no service of the system, such as the one that starts applications
+        f"(allow process-exec (literal {_sbpl(interpreter)}))",  # sandbox-exec starts the interpreter
+        f"(allow file-read* file-map-executable {' '.join(code)})",
+        f"(allow file-read* {' '.join(files)})",
+        f"(allow file-read-metadata {' '.join(f'(literal {_sbpl(a)})' for a in above)})",
+        f"(allow file-write* (subpath {_sbpl(workdir)}))",
+    ])
+
+
+def run_isolated(path, stdin=None, timeout=LCB_TIMEOUT_S):
+    """Run the Python program at `path` with no network, no access to the home directory,
+    a minimal environment and a new working directory, the only place it can write."""
+    workdir = os.path.realpath(tempfile.mkdtemp(prefix="bench2_run_"))
+    try:
+        command = [sys.executable, "-I", path]
+        if SANDBOX_ENABLED:
+            if not os.access(SANDBOX_EXEC, os.X_OK):
+                raise SandboxUnavailable(
+                    f"{SANDBOX_EXEC} not found: the graded programs would run with no isolation. "
+                    "Run on macOS, or pass --no-sandbox to accept that.")
+            command = [SANDBOX_EXEC, "-p", _sandbox_profile(os.path.realpath(path), workdir), *command]
+        env = {"PATH": "/usr/bin:/bin", "HOME": workdir, "TMPDIR": workdir}
+        env.update({k: os.environ[k] for k in ("LANG", "LC_ALL", "LC_CTYPE") if k in os.environ})
+        return subprocess.run(command, input=stdin, capture_output=True, text=True,
+                              timeout=timeout, cwd=workdir, env=env)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+# Tests in code_generation_lite that contradict the problem statement, as indices into
+# public + private tests. The grader skips them.
+LCB_INVALID_TESTS = {
+    "abc397_d": {41},  # N=27 expects "3 0", but x and y must be positive
+    "3442": {2},       # rewardValues goes down to -999, but the minimum is 1
+}
+
 # Import prelude of the official LiveCodeBench runner
 # (lcb_runner/evaluation/testing_util.py, import_string). Solutions may rely on
 # these names without importing them, e.g. `List[int]` from typing.
@@ -522,10 +643,7 @@ def _run_lcb_program(program, stdin=None):
     try:
         with os.fdopen(fd, 'w') as fh:
             fh.write(f"{LCB_PRELUDE}\n{program}")
-        return subprocess.run(
-            [sys.executable, path],
-            input=stdin, capture_output=True, text=True, timeout=LCB_TIMEOUT_S,
-        )
+        return run_isolated(path, stdin=stdin, timeout=LCB_TIMEOUT_S)
     finally:
         os.unlink(path)
 
@@ -566,6 +684,8 @@ def _run_lcb_functional_test(code, test_case, fn_name, starter_code):
         return (got == expected), 'ok' if got == expected else f'mismatch'
     except subprocess.TimeoutExpired:
         return False, 'timeout'
+    except SandboxUnavailable:
+        raise
     except Exception as e:
         return False, f'exec_error: {e}'
 
@@ -582,6 +702,8 @@ def _run_lcb_stdin_test(code, test_case):
         return (got_lines == exp_lines), 'ok' if got_lines == exp_lines else 'mismatch'
     except subprocess.TimeoutExpired:
         return False, 'timeout'
+    except SandboxUnavailable:
+        raise
     except Exception as e:
         return False, f'exec_error: {e}'
 
@@ -599,7 +721,10 @@ def grade_livecodebench(question, response_text):
     fn_name = question.get('fn_name')
     starter = question.get('starter_code', '')
 
+    invalid = LCB_INVALID_TESTS.get(question['question_id'], ())
     for idx, tc in enumerate(tests):
+        if idx in invalid:
+            continue
         tc_type = tc.get('testtype', testtype)
         if tc_type == 'functional':
             if not fn_name:
@@ -610,6 +735,13 @@ def grade_livecodebench(question, response_text):
         if not ok:
             return False, question['question_id'], f'fail_test{idx}:{reason}'
     return True, question['question_id'], 'pass'
+
+def humaneval_program(question, code):
+    """Test program for a HumanEval answer. The prompt goes first, as in the official
+    harness: an answer may use its imports and its helper functions (e.g. `poly` in
+    HumanEval/32). `pass` closes the unfinished target function, which `code` redefines."""
+    return (f"{question['prompt']}\n    pass\n\n{code}\n{question['test_code']}"
+            f"\ncheck({question['entry_point']})")
 
 # ---- Grading ----
 
@@ -648,15 +780,16 @@ def grade(benchmark, question, response_text, finish_reason):
             code = code.split("```")[1].split("```")[0]
         import tempfile
         try:
-            full_code = code + "\n" + question['test_code'] + f"\ncheck({question['entry_point']})"
+            full_code = humaneval_program(question, code)
             with tempfile.NamedTemporaryFile(mode='w', suffix='.py', delete=False) as f:
                 f.write(full_code)
                 f.flush()
-                result = subprocess.run([sys.executable, f.name],
-                                      capture_output=True, text=True, timeout=10)
+                result = run_isolated(f.name, timeout=10)
                 ok = result.returncode == 0
                 os.unlink(f.name)
                 return ok, question['entry_point'], 'pass' if ok else 'fail'
+        except SandboxUnavailable:
+            raise
         except Exception as e:
             return False, question['entry_point'], f'exec_error: {e}'
 
@@ -888,7 +1021,10 @@ if __name__ == '__main__':
     parser.add_argument("--min-p", type=float, default=None)
     parser.add_argument("--presence-penalty", type=float, default=None)
     parser.add_argument("--repetition-penalty", type=float, default=None)
+    parser.add_argument("--no-sandbox", action="store_true",
+                        help="Run the graded programs without sandbox-exec (no isolation from the network and the home directory)")
     args = parser.parse_args()
+    SANDBOX_ENABLED = not args.no_sandbox
     REASONING_EFFORT = args.reasoning_effort
     TEMPERATURE = args.temperature
     SAMPLING = sampling_from_args(top_p=args.top_p, top_k=args.top_k, min_p=args.min_p,
