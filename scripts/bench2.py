@@ -564,20 +564,36 @@ def _python_paths():
     return dirs, links
 
 
+def _ancestors(path):
+    """Every directory above `path`, without the root."""
+    found, path = [], os.path.dirname(path)
+    while path != "/":
+        found.append(path)
+        path = os.path.dirname(path)
+    return found
+
+
 def _sandbox_profile(program, workdir):
-    """Profile for sandbox-exec. A later rule wins over an earlier one."""
-    home = os.path.realpath(os.path.expanduser("~"))
+    """Profile for sandbox-exec. It denies by default. A later rule wins over an earlier one.
+    Known limit: no rule blocks the sysctl KERN_PROCARGS2, so the program can read the
+    arguments and the start environment of the processes of the same user."""
     dirs, links = _python_paths()
-    readable = [f"(subpath {_sbpl(p)})" for p in [*dirs, workdir]]
-    readable += [f"(literal {_sbpl(p)})" for p in [*links, program]]
+    interpreter = os.path.realpath(sys.executable)
+    code = [f"(subpath {_sbpl(p)})" for p in dirs]
+    files = [f"(subpath {_sbpl(workdir)})"] + [f"(literal {_sbpl(p)})" for p in [*links, program]]
+    # The interpreter reads the attributes of each directory above a path that it opens.
+    above = sorted({a for p in [*dirs, *links, program, workdir, interpreter] for a in _ancestors(p)})
     return "\n".join([
         "(version 1)",
-        "(allow default)",
+        "(deny default)",
+        '(import "system.sb")',  # system libraries, devices and the calls that a process needs to start
         "(deny network*)",
-        f"(deny file-read* (subpath {_sbpl(home)}))",
-        f"(allow file-read* {' '.join(readable)})",
-        "(deny file-write*)",
-        f'(allow file-write* (subpath {_sbpl(workdir)}) (literal "/dev/null"))',
+        "(deny mach-lookup)",  # no service of the system, such as the one that starts applications
+        f"(allow process-exec (literal {_sbpl(interpreter)}))",  # sandbox-exec starts the interpreter
+        f"(allow file-read* file-map-executable {' '.join(code)})",
+        f"(allow file-read* {' '.join(files)})",
+        f"(allow file-read-metadata {' '.join(f'(literal {_sbpl(a)})' for a in above)})",
+        f"(allow file-write* (subpath {_sbpl(workdir)}))",
     ])
 
 

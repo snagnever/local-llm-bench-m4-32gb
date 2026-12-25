@@ -76,6 +76,56 @@ def test_program_cannot_list_the_real_home_directory(tmp_path):
     assert proc.stdout == "blocked\n", proc.stderr
 
 
+def test_program_cannot_read_a_file_outside_the_home_directory(tmp_path):
+    # The temporary directories of the user hold files of other programs.
+    assert Path.home() not in tmp_path.resolve().parents
+    (tmp_path / "other.txt").write_text("private")
+    proc = _run(tmp_path, (
+        "try:\n"
+        f"    print(open({str(tmp_path / 'other.txt')!r}).read())\n"
+        "except OSError:\n"
+        "    print('blocked')\n"))
+    assert proc.stdout == "blocked\n", proc.stderr
+
+
+def test_program_cannot_run_another_program(tmp_path):
+    # A program such as /usr/bin/open asks the system to start a process with no sandbox.
+    proc = _run(tmp_path, (
+        "import subprocess\n"
+        "try:\n"
+        "    subprocess.run(['/usr/bin/true'], check=True)\n"
+        "    print('ran')\n"
+        "except (OSError, subprocess.SubprocessError):\n"
+        "    print('blocked')\n"))
+    assert proc.stdout == "blocked\n", proc.stderr
+
+
+def test_program_cannot_reach_the_service_that_starts_applications(tmp_path):
+    proc = _run(tmp_path, (
+        "import ctypes\n"
+        "libc = ctypes.CDLL(None)\n"
+        "bootstrap = ctypes.c_uint.in_dll(libc, 'bootstrap_port')\n"
+        "port = ctypes.c_uint()\n"
+        "status = libc.bootstrap_look_up(bootstrap, b'com.apple.coreservices.launchservicesd', ctypes.byref(port))\n"
+        "print('reached' if status == 0 else 'blocked')\n"))
+    assert proc.stdout == "blocked\n", proc.stderr
+
+
+@pytest.mark.xfail(reason="known limit: sandbox-exec has no rule that blocks KERN_PROCARGS2")
+def test_program_cannot_read_the_arguments_and_environment_of_the_grader(tmp_path):
+    # KERN_PROCARGS2 returns the arguments and the start environment of a process of the same user.
+    # These rules do not block it on macOS 26.6: sysctl-read, process-info*, syscall-unix.
+    proc = _run(tmp_path, (
+        "import ctypes, os\n"
+        "libc = ctypes.CDLL(None)\n"
+        "mib = (ctypes.c_int * 3)(1, 49, os.getppid())  # CTL_KERN, KERN_PROCARGS2\n"
+        "size = ctypes.c_size_t(1 << 20)\n"
+        "data = ctypes.create_string_buffer(size.value)\n"
+        "status = libc.sysctl(mib, 3, data, ctypes.byref(size), None, 0)\n"
+        "print('read' if status == 0 and size.value else 'blocked')\n"))
+    assert proc.stdout == "blocked\n", proc.stderr
+
+
 def test_program_cannot_write_outside_its_working_directory(tmp_path):
     target = tmp_path / "out.txt"
     proc = _run(tmp_path, (

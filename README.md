@@ -121,11 +121,15 @@ Both `functional` (LeetCode-style) and `stdin` (AtCoder/Codeforces-style) test t
 are executed with a 12s per-test timeout; pass@1 = all tests pass.
 
 **Isolation of the graded code.** `humaneval` and `livecodebench` run code that the model
-wrote. `bench2.py` runs each program with `sandbox-exec` (macOS): no network, no access to
-the home directory, a minimal environment, and a new working directory as the only place
-it can write. On a machine without `sandbox-exec` the grader stops. Pass `--no-sandbox` to
-run without it. The LiveCodeBench loader downloads one pinned commit of the dataset
-(`LCB_REVISION`).
+wrote. `bench2.py` runs each program with `sandbox-exec` (macOS). The profile denies by
+default. The program has no network, starts no other program and reaches no service of the
+system. It reads only the system libraries, the interpreter, its own file and a new working
+directory, the only place it can write. It gets a minimal environment. On a machine without
+`sandbox-exec` the grader stops. Pass `--no-sandbox` to run without it. Known limit:
+`sandbox-exec` has no rule that blocks the sysctl `KERN_PROCARGS2`, so the program can read
+the arguments and the start environment of the processes of the same user. Do not start the
+grader, or a server on the same machine, with a secret in an argument or in the environment.
+The LiveCodeBench loader downloads one pinned commit of the dataset (`LCB_REVISION`).
 
 ### View results
 
